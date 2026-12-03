@@ -33,12 +33,14 @@ public class SimulationController {
     private final SimulationMapper simulationMapper;
     private final SimulationResetService simulationResetService;
 
+    // Generate wipes every simulation's robots/tasks and Reset deletes one run's. Two of these
+    // overlapping (two tabs or two visitors) delete the same rows and the loser fails with
+    // StaleStateException, so they run one at a time. Held outside the @Transactional services
+    // so each transaction commits before the next starts. Assumes a single backend instance.
+    private final Object simulationLock = new Object();
+
     @PostMapping("/generate")
     public ResponseEntity<SimulationResultDTO> generate(@RequestBody(required = false) SimulationConfig config) {
-        // clear any leftover simulation robots/tasks from previous runs so they
-        // do not accumulate in the database on each new Start
-        simulationResetService.resetAll();
-
         // No body → run the preset defaults. No seed in the body → pick a random one.
         if (config == null) {
             config = new SimulationConfig();
@@ -47,13 +49,21 @@ public class SimulationController {
             config.setRandomSeed();
         }
 
-        SimulationResult result = simulationEngine.generate(config);
-        return ResponseEntity.ok(simulationMapper.toDTO(result));
+        synchronized (simulationLock) {
+            // clear any leftover simulation robots/tasks from previous runs so they
+            // do not accumulate in the database on each new Start
+            simulationResetService.resetAll();
+
+            SimulationResult result = simulationEngine.generate(config);
+            return ResponseEntity.ok(simulationMapper.toDTO(result));
+        }
     }
 
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> reset(@PathVariable Long id) {
-        simulationResetService.reset(id);
+        synchronized (simulationLock) {
+            simulationResetService.reset(id);
+        }
         return ResponseEntity.noContent().build();
     }
 
