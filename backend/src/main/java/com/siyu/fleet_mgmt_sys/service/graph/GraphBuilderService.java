@@ -1,24 +1,19 @@
 package com.siyu.fleet_mgmt_sys.service.graph;
 
 import com.siyu.fleet_mgmt_sys.model.Road;
-import com.siyu.fleet_mgmt_sys.model.graph.GraphEdge;
 import com.siyu.fleet_mgmt_sys.model.graph.GraphNode;
-import com.siyu.fleet_mgmt_sys.repository.GraphEdgeRepository;
-import com.siyu.fleet_mgmt_sys.repository.GraphNodeRepository;
 import com.siyu.fleet_mgmt_sys.repository.RoadRepository;
-import com.siyu.fleet_mgmt_sys.util.SpeedBandUtils;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.*;
 
 import static com.siyu.fleet_mgmt_sys.util.SpeedBandUtils.toMetresPerSecond;
 
-@Slf4j
-@Service
-@RequiredArgsConstructor
 /**
  * Constructs a persistent graph based on road segment info from LTA API.
  *
@@ -26,19 +21,40 @@ import static com.siyu.fleet_mgmt_sys.util.SpeedBandUtils.toMetresPerSecond;
  * 1. Create nodes from all road endpoints
  * 2. Create initial forward edges between endpoint nodes, calculating baseline travel times
  * 3. Detect crossings, insert junction nodes, split edges at junctions
+ *
+ * Built to fit a small (~384 MB heap) server: roads are reduced to plain segments before the
+ * heavy work, only actually-crossing segment pairs are remembered, and nodes/edges are written
+ * with batched JDBC inserts instead of being held as managed JPA entities. The whole write runs in
+ * one transaction, so a crash can never leave nodes without edges.
  */
+@Slf4j
+@Service
+@RequiredArgsConstructor
 public class GraphBuilderService {
 
     private static final double SNAP_THRESHOLD_DEGREES = 0.000001;  // filtering out floating point noise
     private static final double GRID_CELL_SIZE = 0.01;              // ~1km cells
     private static final int DEFAULT_SPEED_BAND = 4;                // ~35 km/h fallback
+    private static final int BATCH_SIZE = 1000;
+
+    private static final String INSERT_NODE =
+            "INSERT INTO graph_nodes (id, latitude, longitude) VALUES (?, ?, ?)";
+    private static final String INSERT_EDGE =
+            "INSERT INTO graph_edges (road_name, from_node_id, to_node_id, link_id, length_metres, current_speed_band) "
+                    + "VALUES (?, ?, ?, ?, ?, ?)";
 
     private final RoadRepository roadRepository;
-    private final GraphNodeRepository graphNodeRepository;
-    private final GraphEdgeRepository graphEdgeRepository;
+    private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate transactionTemplate;
+
+    /** True when a usable graph is stored. Nodes without edges (an interrupted old build) don't count. */
+    public boolean isBuilt() {
+        Long edges = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM graph_edges", Long.class);
+        return edges != null && edges > 0;
+    }
 
     public void buildIfEmpty() {
-        if (graphNodeRepository.count() > 0) {
+        if (isBuilt()) {
             log.info("Graph already built, skipping.");
             return;
         }
@@ -46,73 +62,72 @@ public class GraphBuilderService {
         build();
     }
 
-    @Transactional
+    /** Rebuilds the stored graph from the roads table, replacing whatever was there. */
     public void build() {
-        // Step 1: Fetch all roads with speed bands in one query (avoids N+1)
-        List<Road> roads = roadRepository.findAllWithSpeedBands();
-        log.info("Loaded {} road segments", roads.size());
+        long started = System.currentTimeMillis();
 
-        // Step 2: Create nodes from all road endpoints, filtering out floating point noise
+        // Step 1: reduce roads to plain segments, then drop the entities before the heavy work
+        List<RoadSegment> segments = loadSegments();
+        log.info("Loaded {} road segments", segments.size());
+        if (segments.isEmpty()) {
+            log.warn("No road segments in the database yet; graph not built.");
+            return;
+        }
+
+        // Step 2: nodes from road endpoints, and one forward edge per road
         Map<String, GraphNode> nodesByKey = new LinkedHashMap<>();
-        for (Road road : roads) {
-            getOrCreateNode(road.getStartLat(), road.getStartLon(), nodesByKey);
-            getOrCreateNode(road.getEndLat(), road.getEndLon(), nodesByKey);
+        List<EdgeSpec> edges = new ArrayList<>(segments.size());
+        for (RoadSegment s : segments) {
+            GraphNode from = getOrCreateNode(s.x1, s.y1, nodesByKey);
+            GraphNode to = getOrCreateNode(s.x2, s.y2, nodesByKey);
+            if (from == to) continue;
+            edges.add(new EdgeSpec(s.linkId, s.roadName, from, to, s.speedBand));
         }
+        segments = null; // edges carry everything still needed
+        log.info("Created {} initial forward edges from {} endpoint nodes", edges.size(), nodesByKey.size());
 
-        // Save only the initial endpoint nodes
-        graphNodeRepository.saveAll(new ArrayList<>(nodesByKey.values()));
-        log.info("Saved {} graph nodes from road endpoints", nodesByKey.size());
+        // Step 3: detect crossings and add junction nodes
+        Map<Integer, List<double[]>> junctionPoints = findJunctions(edges, nodesByKey);
+        log.info("Found junctions on {} edges; {} nodes in total", junctionPoints.size(), nodesByKey.size());
 
-        // Step 3: Create initial forward-only edges between endpoint nodes
-        List<GraphEdge> initialEdges = new ArrayList<>();
+        // Step 4: write nodes and split edges in one transaction
+        List<GraphNode> nodes = new ArrayList<>(nodesByKey.values());
+        int[] edgeCount = {0};
+        transactionTemplate.executeWithoutResult(status -> {
+            jdbcTemplate.update("DELETE FROM graph_edges");
+            jdbcTemplate.update("DELETE FROM graph_nodes");
+            insertNodes(nodes);
+            edgeCount[0] = insertEdges(edges, junctionPoints, nodesByKey);
+        });
+
+        log.info("Graph built: {} nodes, {} edges in {} s",
+                nodes.size(), edgeCount[0], (System.currentTimeMillis() - started) / 1000);
+    }
+
+    private List<RoadSegment> loadSegments() {
+        List<Road> roads = roadRepository.findAllWithSpeedBands();
+        List<RoadSegment> segments = new ArrayList<>(roads.size());
         for (Road road : roads) {
-            GraphNode from = nodesByKey.get(snapKey(road.getStartLat(), road.getStartLon()));
-            GraphNode to   = nodesByKey.get(snapKey(road.getEndLat(), road.getEndLon()));
-
-            if (from == null || to == null || from == to) continue;
-
-            int speedBand = road.getRoadSpeedBand() != null
-                    ? road.getRoadSpeedBand().getSpeedBand() != null
-                      ? road.getRoadSpeedBand().getSpeedBand()
-                      : DEFAULT_SPEED_BAND
-                    : DEFAULT_SPEED_BAND;
-
-            double length = haversineMetres(
+            Integer band = road.getRoadSpeedBand() != null ? road.getRoadSpeedBand().getSpeedBand() : null;
+            segments.add(new RoadSegment(
+                    road.getId(),
                     road.getStartLat(), road.getStartLon(),
-                    road.getEndLat(), road.getEndLon());
-
-            double speedMps = SpeedBandUtils.toMetresPerSecond(speedBand);
-            double travelTime = length / speedMps;
-
-            initialEdges.add(GraphEdge.builder()
-                    .fromNode(from)
-                    .toNode(to)
-                    .linkId(road.getId())
-                    .roadName(road.getRoadName())   // ← fixed: was missing
-                    .lengthMetres(length)
-                    .currentSpeedBand(speedBand)
-                    .travelTimeSeconds(travelTime)
-                    .build());
+                    road.getEndLat(), road.getEndLon(),
+                    band != null ? band : DEFAULT_SPEED_BAND,
+                    road.getRoadName()));
         }
-        log.info("Created {} initial forward edges", initialEdges.size());
-
-        // Step 4: Detect crossings, insert junction nodes, split edges
-        List<GraphEdge> finalEdges = resolveIntersections(initialEdges, nodesByKey);
-        graphEdgeRepository.saveAll(finalEdges);
-        log.info("Saved {} final directional edges", finalEdges.size());
+        return segments;
     }
 
     // ─── Intersection resolution ──────────────────────────────────────────────
 
-    private List<GraphEdge> resolveIntersections(List<GraphEdge> edges,
-                                                 Map<String, GraphNode> nodesByKey) {
-        // Build spatial grid from edges
-        List<RoadSegment> segments = edgesToSegments(edges);
-        Map<String, List<Integer>> grid = buildGrid(segments);
+    private Map<Integer, List<double[]>> findJunctions(List<EdgeSpec> edges, Map<String, GraphNode> nodesByKey) {
+        Map<String, List<Integer>> grid = buildGrid(edges);
 
-        // Collect junction points per edge index
         Map<Integer, List<double[]>> junctionPoints = new HashMap<>();
-        Set<String> checked = new HashSet<>();
+        // Two segments sharing several cells get compared more than once. Only pairs that actually
+        // cross are remembered (as packed longs) so a junction isn't recorded twice.
+        LongOpenHashSet crossingPairs = new LongOpenHashSet();
 
         for (List<Integer> cellIndices : grid.values()) {
             for (int i = 0; i < cellIndices.size(); i++) {
@@ -120,90 +135,90 @@ public class GraphBuilderService {
                     int idxA = cellIndices.get(i);
                     int idxB = cellIndices.get(j);
 
-                    String pairKey = idxA + ":" + idxB;
-                    if (!checked.add(pairKey)) continue;
-
-                    RoadSegment a = segments.get(idxA);
-                    RoadSegment b = segments.get(idxB);
+                    EdgeSpec a = edges.get(idxA);
+                    EdgeSpec b = edges.get(idxB);
 
                     double[] intersection = intersect(
-                            a.x1, a.y1, a.x2, a.y2,
-                            b.x1, b.y1, b.x2, b.y2);
+                            a.from.getLatitude(), a.from.getLongitude(), a.to.getLatitude(), a.to.getLongitude(),
+                            b.from.getLatitude(), b.from.getLongitude(), b.to.getLatitude(), b.to.getLongitude());
+                    if (intersection == null) continue;
 
-                    if (intersection != null) {
-                        // Create junction node — only if not already exists
-                        getOrCreateNode(intersection[0], intersection[1], nodesByKey);
-                        junctionPoints
-                                .computeIfAbsent(idxA, k -> new ArrayList<>())
-                                .add(intersection);
-                        junctionPoints
-                                .computeIfAbsent(idxB, k -> new ArrayList<>())
-                                .add(intersection);
-                    }
+                    long pairKey = ((long) Math.min(idxA, idxB) << 32) | Math.max(idxA, idxB);
+                    if (!crossingPairs.add(pairKey)) continue;
+
+                    getOrCreateNode(intersection[0], intersection[1], nodesByKey);
+                    junctionPoints.computeIfAbsent(idxA, k -> new ArrayList<>()).add(intersection);
+                    junctionPoints.computeIfAbsent(idxB, k -> new ArrayList<>()).add(intersection);
                 }
             }
         }
+        return junctionPoints;
+    }
 
-        // Save only newly created junction nodes (id == null means not yet persisted)
-        List<GraphNode> newNodes = nodesByKey.values().stream()
-                .filter(n -> n.getId() == null)
-                .toList();
-        if (!newNodes.isEmpty()) {
-            graphNodeRepository.saveAll(newNodes);
-            log.info("Inserted {} junction nodes", newNodes.size());
-        }
+    // ─── Persistence (batched JDBC) ───────────────────────────────────────────
 
-        // Build final edge list — split where needed, respecting original direction
-        List<GraphEdge> finalEdges = new ArrayList<>();
-        for (int i = 0; i < edges.size(); i++) {
-            GraphEdge edge = edges.get(i);
-            List<double[]> junctions = junctionPoints.get(i);
-
-            if (junctions == null || junctions.isEmpty()) {
-                // No junction on this edge — add original forward direction only
-                finalEdges.add(edge);
-            } else {
-                // Has junctions — split produces sequential forward edges
-                finalEdges.addAll(splitEdge(edge, junctions, nodesByKey));
+    private void insertNodes(List<GraphNode> nodes) {
+        // The table was just emptied, so ids restart at 1. The sequence Hibernate uses for any
+        // later node inserts is moved past them (pooled optimizer hands out ids below its value).
+        List<Object[]> batch = new ArrayList<>(BATCH_SIZE);
+        long id = 0;
+        for (GraphNode node : nodes) {
+            node.setId(++id);
+            batch.add(new Object[]{node.getId(), node.getLatitude(), node.getLongitude()});
+            if (batch.size() == BATCH_SIZE) {
+                jdbcTemplate.batchUpdate(INSERT_NODE, batch);
+                batch.clear();
             }
         }
+        if (!batch.isEmpty()) jdbcTemplate.batchUpdate(INSERT_NODE, batch);
+        jdbcTemplate.queryForObject("SELECT setval('graph_node_seq', ?)", Long.class, id + 50);
+    }
 
-        return finalEdges;
+    private int insertEdges(List<EdgeSpec> edges, Map<Integer, List<double[]>> junctionPoints,
+                            Map<String, GraphNode> nodesByKey) {
+        List<Object[]> batch = new ArrayList<>(BATCH_SIZE);
+        int count = 0;
+        for (int i = 0; i < edges.size(); i++) {
+            EdgeSpec edge = edges.get(i);
+            List<double[]> junctions = junctionPoints.get(i);
+            List<Object[]> rows = (junctions == null || junctions.isEmpty())
+                    ? Collections.singletonList(edgeRow(edge.roadName, edge.from, edge.to, edge))
+                    : splitEdge(edge, junctions, nodesByKey);
+            for (Object[] row : rows) {
+                batch.add(row);
+                count++;
+                if (batch.size() == BATCH_SIZE) {
+                    jdbcTemplate.batchUpdate(INSERT_EDGE, batch);
+                    batch.clear();
+                }
+            }
+        }
+        if (!batch.isEmpty()) jdbcTemplate.batchUpdate(INSERT_EDGE, batch);
+        return count;
+    }
+
+    private Object[] edgeRow(String roadName, GraphNode from, GraphNode to, EdgeSpec edge) {
+        double length = haversineMetres(from.getLatitude(), from.getLongitude(), to.getLatitude(), to.getLongitude());
+        return new Object[]{roadName, from.getId(), to.getId(), edge.linkId, length, edge.speedBand};
     }
 
     // ─── Spatial grid (index-based) ───────────────────────────────────────────
 
-    private List<RoadSegment> edgesToSegments(List<GraphEdge> edges) {
-        List<RoadSegment> segments = new ArrayList<>();
-        for (GraphEdge edge : edges) {
-            segments.add(new RoadSegment(
-                    edge.getLinkId(),
-                    edge.getFromNode().getLatitude(),
-                    edge.getFromNode().getLongitude(),
-                    edge.getToNode().getLatitude(),
-                    edge.getToNode().getLongitude(),
-                    edge.getCurrentSpeedBand(),
-                    edge.getRoadName()
-            ));
-        }
-        return segments;
-    }
-
-    private Map<String, List<Integer>> buildGrid(List<RoadSegment> segments) {
+    private Map<String, List<Integer>> buildGrid(List<EdgeSpec> edges) {
         Map<String, List<Integer>> grid = new HashMap<>();
-        for (int i = 0; i < segments.size(); i++) {
-            for (String cellKey : getCellKeys(segments.get(i))) {
+        for (int i = 0; i < edges.size(); i++) {
+            for (String cellKey : getCellKeys(edges.get(i))) {
                 grid.computeIfAbsent(cellKey, k -> new ArrayList<>()).add(i);
             }
         }
         return grid;
     }
 
-    private List<String> getCellKeys(RoadSegment seg) {
-        double minLat = Math.min(seg.x1, seg.x2);
-        double maxLat = Math.max(seg.x1, seg.x2);
-        double minLon = Math.min(seg.y1, seg.y2);
-        double maxLon = Math.max(seg.y1, seg.y2);
+    private List<String> getCellKeys(EdgeSpec e) {
+        double minLat = Math.min(e.from.getLatitude(), e.to.getLatitude());
+        double maxLat = Math.max(e.from.getLatitude(), e.to.getLatitude());
+        double minLon = Math.min(e.from.getLongitude(), e.to.getLongitude());
+        double maxLon = Math.max(e.from.getLongitude(), e.to.getLongitude());
 
         // Convert coordinates to exact integer indices to prevent floating point drift
         int minLatIdx = (int) Math.floor(minLat / GRID_CELL_SIZE);
@@ -241,61 +256,29 @@ public class GraphBuilderService {
 
     // ─── Edge splitting ───────────────────────────────────────────────────────
 
-    private List<GraphEdge> splitEdge(GraphEdge edge, List<double[]> junctions,
-                                      Map<String, GraphNode> nodesByKey) {
-        double startLat = edge.getFromNode().getLatitude();
-        double startLon = edge.getFromNode().getLongitude();
+    private List<Object[]> splitEdge(EdgeSpec edge, List<double[]> junctions,
+                                     Map<String, GraphNode> nodesByKey) {
+        double startLat = edge.from.getLatitude();
+        double startLon = edge.from.getLongitude();
 
         // Sort junctions by distance from edge start
         junctions.sort(Comparator.comparingDouble(p ->
                 Math.pow(p[0] - startLat, 2) + Math.pow(p[1] - startLon, 2)));
 
-        List<GraphEdge> result = new ArrayList<>();
-        GraphNode prev = edge.getFromNode();
-        int subIndex = 1;  // ← counter for sub-edge naming, scoped to this split call
-
-        int safeSpeedBand = (edge.getCurrentSpeedBand() != null && edge.getCurrentSpeedBand() > 0)
-                ? edge.getCurrentSpeedBand()
-                : DEFAULT_SPEED_BAND;
-        double speedMps = toMetresPerSecond(safeSpeedBand);
+        List<Object[]> result = new ArrayList<>();
+        GraphNode prev = edge.from;
+        int subIndex = 1;  // counter for sub-edge naming, scoped to this split call
 
         for (double[] junction : junctions) {
             GraphNode junctionNode = nodesByKey.get(snapKey(junction[0], junction[1]));
             if (junctionNode == null || junctionNode == prev) continue;
 
-            double length = haversineMetres(
-                    prev.getLatitude(), prev.getLongitude(),
-                    junctionNode.getLatitude(), junctionNode.getLongitude());
-
-            result.add(GraphEdge.builder()
-                    .fromNode(prev)
-                    .toNode(junctionNode)
-                    .linkId(edge.getLinkId())
-                    .roadName(edge.getRoadName() + "-" + subIndex++)  // ← named sequentially
-                    .lengthMetres(length)
-                    .currentSpeedBand(safeSpeedBand)
-                    .travelTimeSeconds(length / speedMps)
-                    .build());
-
+            result.add(edgeRow(edge.roadName + "-" + subIndex++, prev, junctionNode, edge));
             prev = junctionNode;
         }
 
         // Final sub-edge to original end node
-        GraphNode end = edge.getToNode();
-        double length = haversineMetres(
-                prev.getLatitude(), prev.getLongitude(),
-                end.getLatitude(), end.getLongitude());
-
-        result.add(GraphEdge.builder()
-                .fromNode(prev)
-                .toNode(end)
-                .linkId(edge.getLinkId())
-                .roadName(edge.getRoadName() + "-" + subIndex)  // ← final segment named too
-                .lengthMetres(length)
-                .currentSpeedBand(safeSpeedBand)
-                .travelTimeSeconds(length / speedMps)
-                .build());
-
+        result.add(edgeRow(edge.roadName + "-" + subIndex, prev, edge.to, edge));
         return result;
     }
 
@@ -327,11 +310,14 @@ public class GraphBuilderService {
         return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
-    // ─── Internal record ──────────────────────────────────────────────────────
+    // ─── Internal records ─────────────────────────────────────────────────────
 
     private record RoadSegment(String linkId,
                                double x1, double y1,
                                double x2, double y2,
                                int speedBand,
                                String roadName) {}
+
+    /** A road edge before splitting: just what's needed to split it and write its rows. */
+    private record EdgeSpec(String linkId, String roadName, GraphNode from, GraphNode to, int speedBand) {}
 }

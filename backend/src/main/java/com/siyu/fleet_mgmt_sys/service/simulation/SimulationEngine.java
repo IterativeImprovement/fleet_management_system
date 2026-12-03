@@ -12,6 +12,7 @@ import com.siyu.fleet_mgmt_sys.repository.RoadRepository;
 import com.siyu.fleet_mgmt_sys.repository.SimulationRunRepository;
 import com.siyu.fleet_mgmt_sys.service.external.OneMapService;
 import com.siyu.fleet_mgmt_sys.service.external.LTAService;
+import com.siyu.fleet_mgmt_sys.service.graph.RouteGraphService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -34,6 +35,7 @@ public class SimulationEngine {
     private final SimulationRobotSeeder simulationRobotSeeder;
     private final OneMapService oneMapService;
     private final LTAService LTAService;
+    private final RouteGraphService routeGraphService;
 
     public SimulationResult generate(SimulationConfig config) {
         // Ensure locations are populated before generation
@@ -41,6 +43,9 @@ public class SimulationEngine {
 
         // Ensure roads are populated before generation
         LTAService.populateIfEmpty(); // this method also saves the speed bands
+
+        // A fresh database has no road graph until roads exist; build it in the background
+        routeGraphService.ensureBuiltAsync();
 
         // Step 1: Get simulation ID (sequential)
         SimulationRun run = new SimulationRun();

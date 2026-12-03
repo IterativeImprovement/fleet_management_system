@@ -14,6 +14,7 @@ import com.siyu.fleet_mgmt_sys.util.SpeedBandUtils;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Holds the road graph in memory for fast A* queries.
@@ -42,10 +43,40 @@ public class RouteGraphService {
 
     private volatile Map<String, List<Long>> fromNodeIdsByLinkId = new ConcurrentHashMap<>();
 
+    private final AtomicBoolean building = new AtomicBoolean(false);
+
     @PostConstruct
     public void load() {
-        graphBuilderService.buildIfEmpty();
-        reload();
+        if (graphBuilderService.isBuilt()) {
+            reload();
+        } else {
+            ensureBuiltAsync();
+        }
+    }
+
+    /**
+     * Builds the graph in the background if none is stored yet, then loads it. Building can take
+     * minutes on a small server, so it must not block startup; routes fail until it finishes.
+     * Safe to call repeatedly (e.g. after roads are first fetched): only one build runs at a time.
+     */
+    public void ensureBuiltAsync() {
+        if (!adjacency.isEmpty() || !building.compareAndSet(false, true)) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                graphBuilderService.buildIfEmpty();
+                if (graphBuilderService.isBuilt()) {
+                    reload();
+                }
+            } catch (Exception e) {
+                log.error("Road graph build failed", e);
+            } finally {
+                building.set(false);
+            }
+        }, "graph-build");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     /**
