@@ -14,4 +14,7 @@ FROM eclipse-temurin:17-jre-jammy
 WORKDIR /app
 COPY --from=build /app/target/*.jar app.jar
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "app.jar"]
+# Heap at 55% of the container: on a 512 MB host that leaves room for the JVM's own
+# memory (classes, threads, JIT), so the process stays under the limit. Placed after
+# JAVA_TOOL_OPTIONS on the command line, so it overrides any percentage set there.
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=55", "-jar", "app.jar"]

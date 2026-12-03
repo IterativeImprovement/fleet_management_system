@@ -6,11 +6,18 @@ import com.siyu.fleet_mgmt_sys.repository.RoadRepository;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.zip.GZIPInputStream;
 
 import static com.siyu.fleet_mgmt_sys.util.SpeedBandUtils.toMetresPerSecond;
 
@@ -22,10 +29,16 @@ import static com.siyu.fleet_mgmt_sys.util.SpeedBandUtils.toMetresPerSecond;
  * 2. Create initial forward edges between endpoint nodes, calculating baseline travel times
  * 3. Detect crossings, insert junction nodes, split edges at junctions
  *
- * Built to fit a small (~384 MB heap) server: roads are reduced to plain segments before the
- * heavy work, only actually-crossing segment pairs are remembered, and nodes/edges are written
- * with batched JDBC inserts instead of being held as managed JPA entities. The whole write runs in
- * one transaction, so a crash can never leave nodes without edges.
+ * Roads rarely change, so a prebuilt graph ships with the app (resources/graph/*.tsv.gz, exported
+ * from a full build) and is streamed into the database on first start. Building from roads is only
+ * the fallback when those files are missing; it needs far more memory than a small server has.
+ * Either way the write runs in one transaction, so a crash can never leave nodes without edges.
+ *
+ * To refresh the bundled graph after roads change: build it locally, then export with
+ *   COPY (SELECT id, latitude, longitude FROM graph_nodes ORDER BY id) TO STDOUT
+ *   COPY (SELECT from_node_id, to_node_id, link_id, coalesce(road_name,''), length_metres,
+ *         current_speed_band FROM graph_edges ORDER BY id) TO STDOUT
+ * gzipped into resources/graph/graph_nodes.tsv.gz and graph_edges.tsv.gz.
  */
 @Slf4j
 @Service
@@ -36,6 +49,8 @@ public class GraphBuilderService {
     private static final double GRID_CELL_SIZE = 0.01;              // ~1km cells
     private static final int DEFAULT_SPEED_BAND = 4;                // ~35 km/h fallback
     private static final int BATCH_SIZE = 1000;
+    private static final String BUNDLED_NODES = "graph/graph_nodes.tsv.gz";
+    private static final String BUNDLED_EDGES = "graph/graph_edges.tsv.gz";
 
     private static final String INSERT_NODE =
             "INSERT INTO graph_nodes (id, latitude, longitude) VALUES (?, ?, ?)";
@@ -58,8 +73,61 @@ public class GraphBuilderService {
             log.info("Graph already built, skipping.");
             return;
         }
-        log.info("Building road graph...");
+        if (importBundled()) {
+            return;
+        }
+        log.info("No bundled graph found; building road graph from roads...");
         build();
+    }
+
+    /** Streams the prebuilt graph shipped with the app into the database. False if it isn't bundled. */
+    public boolean importBundled() {
+        ClassPathResource nodesFile = new ClassPathResource(BUNDLED_NODES);
+        ClassPathResource edgesFile = new ClassPathResource(BUNDLED_EDGES);
+        if (!nodesFile.exists() || !edgesFile.exists()) {
+            return false;
+        }
+        long started = System.currentTimeMillis();
+        log.info("Importing bundled road graph...");
+        int[] counts = new int[2];
+        transactionTemplate.executeWithoutResult(status -> {
+            jdbcTemplate.update("DELETE FROM graph_edges");
+            jdbcTemplate.update("DELETE FROM graph_nodes");
+            // nodes: id, latitude, longitude
+            counts[0] = streamRows(nodesFile, INSERT_NODE, f -> new Object[]{
+                    Long.parseLong(f[0]), Double.parseDouble(f[1]), Double.parseDouble(f[2])});
+            // edges: from_node_id, to_node_id, link_id, road_name, length_metres, current_speed_band
+            counts[1] = streamRows(edgesFile, INSERT_EDGE, f -> new Object[]{
+                    f[3].isEmpty() ? null : f[3], Long.parseLong(f[0]), Long.parseLong(f[1]), f[2],
+                    Double.parseDouble(f[4]), Integer.parseInt(f[5])});
+            Long maxId = jdbcTemplate.queryForObject("SELECT COALESCE(MAX(id), 0) FROM graph_nodes", Long.class);
+            jdbcTemplate.queryForObject("SELECT setval('graph_node_seq', ?)", Long.class, maxId + 50);
+        });
+        log.info("Imported bundled graph: {} nodes, {} edges in {} s",
+                counts[0], counts[1], (System.currentTimeMillis() - started) / 1000);
+        return true;
+    }
+
+    private int streamRows(ClassPathResource file, String sql, java.util.function.Function<String[], Object[]> toRow) {
+        List<Object[]> batch = new ArrayList<>(BATCH_SIZE);
+        int count = 0;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new GZIPInputStream(file.getInputStream()), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                batch.add(toRow.apply(line.split("	", -1)));
+                count++;
+                if (batch.size() == BATCH_SIZE) {
+                    jdbcTemplate.batchUpdate(sql, batch);
+                    batch.clear();
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to read " + file.getPath(), e);
+        }
+        if (!batch.isEmpty()) jdbcTemplate.batchUpdate(sql, batch);
+        return count;
     }
 
     /** Rebuilds the stored graph from the roads table, replacing whatever was there. */

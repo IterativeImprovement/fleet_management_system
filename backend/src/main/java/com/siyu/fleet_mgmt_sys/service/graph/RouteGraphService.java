@@ -8,6 +8,7 @@ import jakarta.annotation.PostConstruct;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import com.siyu.fleet_mgmt_sys.util.SpeedBandUtils;
 
@@ -45,6 +46,10 @@ public class RouteGraphService {
 
     private final AtomicBoolean building = new AtomicBoolean(false);
 
+    // Off in tests: the H2 test database doesn't need a 150k-edge road graph.
+    @Value("${graph.bootstrap.enabled:true}")
+    private boolean bootstrapEnabled;
+
     @PostConstruct
     public void load() {
         if (graphBuilderService.isBuilt()) {
@@ -60,7 +65,7 @@ public class RouteGraphService {
      * Safe to call repeatedly (e.g. after roads are first fetched): only one build runs at a time.
      */
     public void ensureBuiltAsync() {
-        if (!adjacency.isEmpty() || !building.compareAndSet(false, true)) {
+        if (!bootstrapEnabled || !adjacency.isEmpty() || !building.compareAndSet(false, true)) {
             return;
         }
         Thread worker = new Thread(() -> {
