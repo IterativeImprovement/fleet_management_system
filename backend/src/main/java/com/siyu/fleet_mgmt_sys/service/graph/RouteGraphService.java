@@ -2,13 +2,12 @@ package com.siyu.fleet_mgmt_sys.service.graph;
 
 import com.siyu.fleet_mgmt_sys.model.graph.GraphEdge;
 import com.siyu.fleet_mgmt_sys.model.graph.GraphNode;
-import com.siyu.fleet_mgmt_sys.repository.GraphEdgeRepository;
-import com.siyu.fleet_mgmt_sys.repository.GraphNodeRepository;
 import jakarta.annotation.PostConstruct;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import com.siyu.fleet_mgmt_sys.util.SpeedBandUtils;
 
@@ -32,8 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @RequiredArgsConstructor
 public class RouteGraphService {
 
-    private final GraphNodeRepository graphNodeRepository;
-    private final GraphEdgeRepository graphEdgeRepository;
+    private final JdbcTemplate jdbcTemplate;
     private final GraphBuilderService graphBuilderService;
 
     @Getter
@@ -50,19 +48,17 @@ public class RouteGraphService {
     @Value("${graph.bootstrap.enabled:true}")
     private boolean bootstrapEnabled;
 
+    /** Loads the graph in the background so the server starts accepting requests straight away. */
     @PostConstruct
     public void load() {
-        if (graphBuilderService.isBuilt()) {
-            reload();
-        } else {
-            ensureBuiltAsync();
-        }
+        ensureBuiltAsync();
     }
 
     /**
-     * Builds the graph in the background if none is stored yet, then loads it. Building can take
-     * minutes on a small server, so it must not block startup; routes fail until it finishes.
-     * Safe to call repeatedly (e.g. after roads are first fetched): only one build runs at a time.
+     * Imports/builds the graph if none is stored yet, then loads it into memory, all on a
+     * background thread: on a slow server this takes a while and must not block startup. Routes
+     * fail until it finishes. Safe to call repeatedly (e.g. after roads are first fetched): it does
+     * nothing once the graph is loaded, and only one load runs at a time.
      */
     public void ensureBuiltAsync() {
         if (!bootstrapEnabled || !adjacency.isEmpty() || !building.compareAndSet(false, true)) {
@@ -70,7 +66,9 @@ public class RouteGraphService {
         }
         Thread worker = new Thread(() -> {
             try {
-                graphBuilderService.buildIfEmpty();
+                if (!graphBuilderService.isBuilt()) {
+                    graphBuilderService.buildIfEmpty();
+                }
                 if (graphBuilderService.isBuilt()) {
                     reload();
                 }
@@ -90,19 +88,39 @@ public class RouteGraphService {
      */
     public void reload() {
         log.info("Loading graph into memory...");
+        long started = System.currentTimeMillis();
 
-        List<GraphNode> allNodes = graphNodeRepository.findAll();
-        List<GraphEdge> allEdges = graphEdgeRepository.findAllWithNodes();
-
+        // Plain JDBC rather than JPA: hydrating ~150k managed entities is slow on a small server,
+        // and these objects are only ever read (speed changes swap in new instances).
         Map<Long, GraphNode> newNodes = new ConcurrentHashMap<>();
-        for (GraphNode node : allNodes) {
-            newNodes.put(node.getId(), node);
-        }
+        jdbcTemplate.query("SELECT id, latitude, longitude FROM graph_nodes", rs -> {
+            long id = rs.getLong(1);
+            newNodes.put(id, GraphNode.builder().id(id).latitude(rs.getDouble(2)).longitude(rs.getDouble(3)).build());
+        });
+
+        List<GraphEdge> allEdges = new ArrayList<>();
+        jdbcTemplate.query("SELECT id, road_name, from_node_id, to_node_id, link_id, length_metres, current_speed_band "
+                + "FROM graph_edges", rs -> {
+            int speedBand = rs.getInt(7);
+            double length = rs.getDouble(6);
+            allEdges.add(GraphEdge.builder()
+                    .id(rs.getLong(1))
+                    .roadName(rs.getString(2))
+                    .fromNode(newNodes.get(rs.getLong(3)))
+                    .toNode(newNodes.get(rs.getLong(4)))
+                    .linkId(rs.getString(5))
+                    .lengthMetres(length)
+                    .currentSpeedBand(speedBand)
+                    // not stored (transient): A* uses it, so derive it like updateSpeedBand does
+                    .travelTimeSeconds(speedBand > 0 ? length / SpeedBandUtils.toMetresPerSecond(speedBand) : Double.MAX_VALUE)
+                    .build());
+        });
 
         Map<Long, CopyOnWriteArrayList<GraphEdge>> newAdjacency = new ConcurrentHashMap<>();
         Map<String, List<Long>> newFromNodeIdsByLinkId = new ConcurrentHashMap<>();
 
         for (GraphEdge edge : allEdges) {
+            if (edge.getFromNode() == null || edge.getToNode() == null) continue;
             newAdjacency
                     .computeIfAbsent(edge.getFromNode().getId(), k -> new CopyOnWriteArrayList<>())
                     .add(edge);
@@ -121,7 +139,8 @@ public class RouteGraphService {
         this.adjacency = newAdjacency;
         this.fromNodeIdsByLinkId = newFromNodeIdsByLinkId;
 
-        log.info("Graph loaded: {} nodes, {} edges", nodes.size(), allEdges.size());
+        log.info("Graph loaded: {} nodes, {} edges in {} s",
+                nodes.size(), allEdges.size(), (System.currentTimeMillis() - started) / 1000);
     }
 
     /**
